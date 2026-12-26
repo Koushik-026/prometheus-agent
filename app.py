@@ -7,6 +7,7 @@ from langchain.callbacks.base import BaseCallbackHandler
 from neo4j import GraphDatabase
 import json
 import re
+import os
 
 # --- Custom Callback Handler for a Clean, Live Streaming UI ---
 class StreamlitCallbackHandler(BaseCallbackHandler):
@@ -28,23 +29,27 @@ class StreamlitCallbackHandler(BaseCallbackHandler):
         self.container.markdown(self.text, unsafe_allow_html=True)
 
 # --- Neo4j Database Connection ---
-URI = "neo4j://localhost:7687"
-AUTH = ("neo4j", "koushikkrishna") # Your correct password
+URI = os.getenv("NEO4J_URI", "neo4j://localhost:7687")
+AUTH = (os.getenv("NEO4J_USERNAME", "neo4j"), os.getenv("NEO4J_PASSWORD"))
 
 # --- Core Functions (search_pubmed, write_to_graph, query_knowledge_graph) ---
-PUBMED_API_KEY = "647103a28f4d3b500a689dfe1f547e415908" 
+PUBMED_API_KEY = os.getenv("PUBMED_API_KEY")
 def search_pubmed(query: str) -> str:
-    search_params = { "db": "pubmed", "term": query, "retmax": 3, "retmode": "xml", "sort": "relevance", "api_key": PUBMED_API_KEY }
+    search_params = { "db": "pubmed", "term": query, "retmax": 3, "retmode": "xml", "sort": "relevance" }
+    if PUBMED_API_KEY:
+        search_params["api_key"] = PUBMED_API_KEY
     try:
-        search_response = requests.get("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi", params=search_params)
+        search_response = requests.get("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi", params=search_params, timeout=20)
         search_response.raise_for_status()
         root = ET.fromstring(search_response.content)
         id_list = root.find("IdList")
         if id_list is None: return "No papers found."
         pmids = [id_elem.text for id_elem in id_list.findall("Id")]
         if not pmids: return "No papers found."
-        fetch_params = { "db": "pubmed", "id": ",".join(pmids), "retmode": "xml", "rettype": "abstract", "api_key": PUBMED_API_KEY }
-        fetch_response = requests.get("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi", params=fetch_params)
+        fetch_params = { "db": "pubmed", "id": ",".join(pmids), "retmode": "xml", "rettype": "abstract" }
+        if PUBMED_API_KEY:
+            fetch_params["api_key"] = PUBMED_API_KEY
+        fetch_response = requests.get("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi", params=fetch_params, timeout=20)
         fetch_response.raise_for_status()
         fetch_root = ET.fromstring(fetch_response.content)
         papers_details = []
@@ -57,11 +62,14 @@ def search_pubmed(query: str) -> str:
             papers_details.append(details)
         if not papers_details: return "Found papers, but could not extract details."
         return json.dumps(papers_details)
-    except Exception as e: return f"Error during PubMed search: {e}"
+    except (requests.RequestException, ET.ParseError): return "PubMed request failed. Check your network and API configuration."
 
 def write_to_graph(content: str, groq_api_key: str) -> str:
     extraction_llm = ChatGroq(model_name="llama-3.1-8b-instant", groq_api_key=groq_api_key)
-    prompt = f"""From the JSON data below, extract key scientific entities and their relationships as a list of triplets in the format [ENTITY_1, RELATIONSHIP, ENTITY_2]. You MUST respond with ONLY a valid JSON list of lists. Example: [["entity1", "relationship", "entity2"]]"""
+    prompt = f"""From the JSON data below, extract key scientific entities and their relationships as a list of triplets in the format [ENTITY_1, RELATIONSHIP, ENTITY_2]. You MUST respond with ONLY a valid JSON list of lists. Example: [["entity1", "relationship", "entity2"]]
+
+Source data:
+{content}"""
     response = None
     try:
         response = extraction_llm.invoke(prompt)
@@ -121,7 +129,9 @@ with st.sidebar:
 st.title("Project Prometheus")
 st.markdown("### Your AI Research Assistant with Memory")
 
-if groq_api_key:
+if not AUTH[1]:
+    st.warning("Set NEO4J_PASSWORD in the environment before starting the agent.")
+elif groq_api_key:
     search_tool = Tool(name="PubMedSearch", func=search_pubmed, description="Use to search for new scientific papers on PubMed.")
     memory_writer_tool = Tool(name="WriteToMemory", func=lambda text: write_to_graph(text, groq_api_key=groq_api_key), description="Use to save key findings from text into the knowledge graph.")
     memory_reader_tool = Tool(name="QueryKnowledgeGraph", func=lambda text: query_knowledge_graph(text, groq_api_key=groq_api_key), description="Use to check your memory for existing connections between concepts. Input is the original user question.")
